@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 import torch
 from tqdm import tqdm
-from newton_schulz_triton import NS_muon, NS_muon_plus, NS_ours  # noqa: F401
+from newton_schulz_triton import NS_muon, NS_muon_plus, NS_ours, NS_schatten  # noqa: F401
 from torch.linalg import LinAlgError
 
 pd.set_option("display.float_format", "{:.3f}".format)
@@ -120,6 +120,17 @@ def polar_error_per_sample(
 
 
 @torch.inference_mode()
+def polar_residual(
+    X: torch.Tensor, Q: torch.Tensor, eps: float = 1e-12
+) -> torch.Tensor:
+    X64 = X.to(torch.float64)
+    Q64 = Q.to(torch.float64)
+    num = torch.linalg.norm(X64 - Q64 @ Q64.mT @ X64, ord="fro", dim=(-2, -1))
+    den = torch.linalg.norm(X64, ord="fro", dim=(-2, -1))
+    return (num / (den + eps)).to(torch.float32)
+
+
+@torch.inference_mode()
 def sv_quantiles_per_sample(
     X: torch.Tensor,
 ):
@@ -178,6 +189,7 @@ ALGOS: Dict[str, callable] = {
     "Muon": NS_muon,
     "Muon+": NS_muon_plus,
     "AOLxMuon+": NS_ours,
+    "SchattenxMuon+": NS_schatten,
 }
 
 
@@ -309,6 +321,7 @@ def main():
                         # Metrics per sample
                         ortho = orthogonality_error_per_sample(Y).detach().cpu().numpy()
                         perr = polar_error_per_sample(Y, Q_ref).detach().cpu().numpy()
+                        p_resid = polar_residual(G, Y).detach().cpu().numpy()
                         # p02, p50, p98 = sv_quantiles_per_sample(Y)
                         # p02 = p02.detach().cpu().numpy()
                         # p50 = p50.detach().cpu().numpy()
@@ -338,6 +351,7 @@ def main():
                                     "sample_time_ms_std": sample_time_ms_std,
                                     "orthogonality_error": float(ortho[i]),
                                     "polar_error": float(perr[i]),
+                                    "polar_residual": float(p_resid[i])
                                     # "sv_p02": float(p02[i]),
                                     # "sv_p50": float(p50[i]),
                                     # "sv_p98": float(p98[i]),

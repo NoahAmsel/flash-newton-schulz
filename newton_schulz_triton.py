@@ -498,19 +498,28 @@ def NS_muon(G: Tensor, iter=5, epsilon: float = 1e-7, dtype=torch.bfloat16):
     return X
 
 
+polar_exp = [
+    (8.28721201814563, -23.595886519098837, 17.300387312530933),
+    (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
+    (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
+    (3.3184196573706015, -2.488488024314874, 0.51004894012372),
+    (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+    (1.891301407787398, -1.2679958271945868, 0.37680408948524835),
+    (1.8750014808534479, -1.2500016453999487, 0.3750001645474248),
+]
+polar_exp = [(a / 1.01, b / 1.01**3, c / 1.01**5) for (a, b, c) in polar_exp]
+
+
 @torch.compile(dynamic=False, fullgraph=True)
 def NS_muon_plus(G: Tensor, iter=5, epsilon: float = 1e-7, dtype=torch.bfloat16):
     """
     Triton implementation of Newton-Schulz iteration
     """
     # Newton-Schulz constants
-    ns_consts = [
-        (4.0848, -6.8946, 2.9270),
-        (3.9505, -6.3029, 2.6377),
-        (3.7418, -5.5913, 2.3037),
-        (2.8769, -3.1427, 1.2046),
-        (2.8366, -3.0525, 1.2012),
-    ][-iter:]
+    if iter > len(polar_exp):
+        ns_consts = polar_exp + [(1.875, -1.25, 0.375),] * (iter - len(polar_exp))
+    else:
+        ns_consts = polar_exp[-iter:]
 
     X = G.to(dtype=dtype)
     if G.size(-2) > G.size(-1):
@@ -545,13 +554,10 @@ def NS_ours(G: Tensor, iter=4, epsilon: float = 1e-7, dtype=torch.bfloat16):
     Triton implementation of Newton-Schulz iteration
     """
     # Newton-Schulz constants
-    ns_consts = [
-        (4.0848, -6.8946, 2.9270),
-        (3.9505, -6.3029, 2.6377),
-        (3.7418, -5.5913, 2.3037),
-        (2.8769, -3.1427, 1.2046),
-        (2.8366, -3.0525, 1.2012),
-    ][-iter:]
+    if iter > len(polar_exp):
+        ns_consts = polar_exp + [(1.875, -1.25, 0.375),] * (iter - len(polar_exp))
+    else:
+        ns_consts = polar_exp[-iter:]
     X = G.to(dtype=dtype)
     if G.size(-2) > G.size(-1):
         X = X.mT
@@ -578,6 +584,49 @@ def NS_ours(G: Tensor, iter=4, epsilon: float = 1e-7, dtype=torch.bfloat16):
     # first NS iteration with reuse of A
     a, b, c = ns_consts[0]
     A = A * s.unsqueeze(-1) * s.unsqueeze(-2)
+    ns_line_2(A, alpha=c, beta=b, out=B)
+    ns_line_3(B, X, a, out=C)
+    X, C = C, X
+
+    # Perform the remaining NS iterations
+    for a, b, c in ns_consts[1:]:
+        ns_line_1(X, out=A)  # A = X @ X.mT
+        ns_line_2(A, alpha=c, beta=b, out=B)  # B = b * A + c * A @ A
+        ns_line_3(B, X, a, out=C)  # C = a * X + B @ X
+        X, C = C, X  # Swap references to avoid unnecessary copies
+
+    if G.size(-2) > G.size(-1):
+        X = X.mT
+    return X
+
+
+@torch.compile(dynamic=False, fullgraph=True)
+def NS_schatten(G: Tensor, iter=4, epsilon: float = 1e-7, dtype=torch.bfloat16):
+    """
+    Triton implementation of Newton-Schulz iteration
+    """
+    # Newton-Schulz constants
+    if iter > len(polar_exp):
+        ns_consts = polar_exp + [(1.875, -1.25, 0.375),] * (iter - len(polar_exp))
+    else:
+        ns_consts = polar_exp[-iter:]
+    X = G.to(dtype=dtype)
+    if G.size(-2) > G.size(-1):
+        X = X.mT
+
+    X = X.contiguous()
+    A = torch.empty((*X.shape[:-1], X.size(-2)), device=X.device, dtype=X.dtype)
+    B = torch.empty_like(A)
+    C = torch.empty_like(X)
+
+    ns_line_1(X, out=A)  # gram matrix A = X @ X.mT
+    s = torch.rsqrt(
+        torch.clamp_min(torch.linalg.matrix_norm(A, ord='fro', dim=(-2, -1)), min=epsilon)
+    ).reshape(-1, 1, 1)  # reciprocal of Schatten 4-norm
+    X = X * s
+    # first NS iteration with reuse of A
+    a, b, c = ns_consts[0]
+    A = A * s**2
     ns_line_2(A, alpha=c, beta=b, out=B)
     ns_line_3(B, X, a, out=C)
     X, C = C, X
