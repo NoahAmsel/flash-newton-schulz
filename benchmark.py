@@ -12,12 +12,14 @@ import argparse
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
+from itertools import islice
 
 import numpy as np
 import pandas as pd
 import torch
 from tqdm import tqdm
 from newton_schulz_triton import NS_muon, NS_muon_plus, NS_ours, NS_schatten  # noqa: F401
+from gradients import GPT2GradientStream, NamedGPT2ModelAndTokenizer, TrainingData
 from torch.linalg import LinAlgError
 
 pd.set_option("display.float_format", "{:.3f}".format)
@@ -55,7 +57,7 @@ def levy_stable(
     return S * frac * t2
 
 
-@torch.inference_mode()
+# @torch.inference_mode()
 def make_batch(
     batch: int,
     m: int,
@@ -65,6 +67,7 @@ def make_batch(
     dist: str,
     seed: int = 0,
     levy_alpha: float = 1.5,
+    wiki_layer_number: int = 0,
 ) -> torch.Tensor:
     gen = torch.Generator(device=device).manual_seed(seed)
     if dist == "normal":
@@ -75,6 +78,21 @@ def make_batch(
         X = levy_stable(
             alpha=levy_alpha, beta=0.0, size=(batch, m, n), device=device
         ).to(dtype)
+    elif dist == "wikitext":
+        assert m == n == -1, "For 'penn_treebank' dist, you get what you get."
+        _, X = next(islice(iter(GPT2GradientStream(
+            gpt_model=NamedGPT2ModelAndTokenizer(
+                model_name="gpt2-medium",
+                random_init=True,
+            ),
+            training_params=TrainingData(
+                batch_size=batch,
+                max_length=1,
+                dataname="wikitext-103-v1",
+            ),
+            verbose=False,
+        )), wiki_layer_number, wiki_layer_number + 1))
+        X = X.unsqueeze(0).to(dtype).to(device)  # unsqueeze to add dummy batch dimension
     else:
         raise ValueError(f"Unknown dist: {dist}")
     return X
@@ -226,7 +244,7 @@ def main():
         type=str,
         nargs="+",
         default=["normal"],
-        choices=["normal", "uniform", "levy"],
+        choices=["normal", "uniform", "levy", "wikitext"],
         help="Input distribution(s); space-separated to test multiple",
     )
     parser.add_argument(
